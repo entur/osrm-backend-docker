@@ -50,7 +50,7 @@ jobs:
       - name: Check that data.osrmVersion matches the base image
         run: |
           image_version=$(sed -nE 's|^FROM ghcr\.io/project-osrm/osrm-backend:(v[0-9]+\.[0-9]+)\..*|\1|p' Dockerfile)
-          data_version=$(sed -nE 's|^  osrmVersion: *["']?([^"' ]+)["']?.*|\1|p' helm/osrm/values.yaml)
+          data_version=$(sed -nE 's|^  osrmVersion: *([^ #]+).*|\1|p' helm/osrm/values.yaml | tr -d "\"'")
           echo "base image: ${image_version:-<not found>}, data.osrmVersion: ${data_version:-<not found>}"
           if [ -z "$image_version" ] || [ "$image_version" != "$data_version" ]; then
             echo "::error::data.osrmVersion in helm/osrm/values.yaml must equal the major.minor of the osrm-backend base image in the Dockerfile. See 'Upgrading the OSRM version' in README.md."
