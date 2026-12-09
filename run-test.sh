@@ -102,9 +102,10 @@ for service_port in "${services[@]}"; do
             continue
         fi
         
-        # Compare responses (ignoring timestamps)
-        expected_norm=$(jq -S 'del(.timestamp) | del(.uuid) | .routes[]? |= del(.uuid)' "$expected_file" 2>/dev/null || echo "")
-        result_norm=$(jq -S 'del(.timestamp) | del(.uuid) | .routes[]? |= del(.uuid)' "$result_file" 2>/dev/null || echo "")
+        # Compare responses, ignoring timestamps and waypoint hints. Hints are opaque,
+        # engine-version-specific blobs (a fixed placeholder in current osrm-backend releases).
+        expected_norm=$(jq -S 'del(.timestamp) | del(.uuid) | del(.waypoints[]?.hint) | .routes[]? |= del(.uuid)' "$expected_file" 2>/dev/null || echo "")
+        result_norm=$(jq -S 'del(.timestamp) | del(.uuid) | del(.waypoints[]?.hint) | .routes[]? |= del(.uuid)' "$result_file" 2>/dev/null || echo "")
         
         if [ "$expected_norm" = "$result_norm" ]; then
             log "✓ $service:$test_name passed"

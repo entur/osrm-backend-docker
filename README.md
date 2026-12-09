@@ -56,66 +56,87 @@ with the downloaded data as input.
 ### Upgrading the OSRM version
 
 **An OSRM version bump is always two coupled actions: a new image _and_ a graph rebuild.**
-OSRM's pre-processed graph files (`*.osrm.*`) are version-locked. A newer `osrm-routed`
-refuses to load data prepared by an older `osrm-extract`/`osrm-contract` (and vice versa),
-failing with:
+OSRM's pre-processed graph files (`*.osrm.*`) are locked to the engine's **major.minor**
+version. Upstream releases monthly as `v<year>.<month>.<patch>`, so in practice every new
+monthly release is incompatible with the previous one; only patch releases share data. A
+newer `osrm-routed` refuses to load data prepared by an older `osrm-extract`/`osrm-contract`
+(and vice versa), failing with an error such as:
 
 ```
 File is incompatible with this version of OSRM:
 /data/norway-latest.osrm.ebg_nodes prepared with OSRM <old> but this is <new>
 ```
 
+or, when the fingerprint layout itself changed (as between v26.4 and v26.11):
+
+```
+Unexpected end of file: osrm_fingerprint.meta: Datatype size does not match file size.
+```
+
 So bumping the base image in the `Dockerfile` alone will **wedge the rollout**: the new
 `osrm-routed` pods CrashLoopBackOff on the still-old graph data, the deployment can't retire
 the old (healthy) pods, and it never converges.
 
-Note that `data.osrmVersion` in the Helm values is **not** the OSRM software version — it is
-only the GCS path prefix (`gs://<bucket>/<osrmVersion>/osrm-<profile>/`) used by both the
-CronJob upload and the deployment download. Bumping it alone does **not** rebuild data; it
-just points both sides at a (possibly empty) new path.
+`data.osrmVersion` in the Helm values is the GCS path prefix
+(`gs://<bucket>/<osrmVersion>/osrm-<profile>/`) used by both the CronJob upload and the
+deployment download. It must equal the major.minor of the base image (`v26.11` for
+`v26.11.0-debian`); the `helm-lint` CI job fails when the two differ, which also stops a
+Dependabot base-image PR from being merged without a prefix bump. Bumping it alone does
+**not** rebuild data; it just points both sides at a (still empty) new path.
 
-Recommended procedure, rolled out one environment at a time (dev → tst → prd):
+The upstream image tags carry a distribution suffix (`v26.11.0-debian`); current releases
+are published for Debian only.
 
-1. Merge the base-image bump together with a bump of `data.osrmVersion` to a fresh prefix
-   (e.g. `v6` → `v26`). Using a *new* prefix keeps the old graph data intact at the old
-   prefix, which is what makes rollback possible. Include any profile fixes the new engine
-   needs — a new engine can add Lua profile properties; run `./run-test.sh` first to catch
-   extract crashes. CD builds the new image and deploys the new engine + prefix.
-2. On deploy the new `osrm-routed` pods CrashLoopBackOff, because the new prefix is still
-   empty. **This is expected and causes no outage:** the rollout never converges, so the old
-   ReplicaSet keeps serving. The old pods are unaffected — they still read the old prefix.
-3. **While the rollout is retrying**, trigger each profile's (suspended) build CronJob to
-   populate the new prefix. Each runs extract → contract → upload → redeploy:
+Recommended procedure (build-then-flip), rolled out one environment at a time
+(dev → tst → prd):
+
+1. Merge the base-image bump together with a bump of `data.osrmVersion` to the matching
+   fresh prefix (e.g. `v26` → `v26.11`). Using a *new* prefix keeps the old graph data
+   intact at the old prefix, which is what makes rollback possible. Include any profile
+   fixes the new engine needs — a new engine can add Lua profile properties; run
+   `./run-test.sh` first to catch extract crashes. CD builds the new image and starts the
+   dev deploy.
+2. **dev:** the image only exists once CD has built it, so the first dev deploy finds an
+   empty prefix. The new `osrm-routed` pods CrashLoopBackOff, the deploy job times out and
+   rolls the release back. **This is expected and causes no outage:** the old ReplicaSet
+   keeps serving from the old prefix throughout. Do not trigger the redeploy CronJobs to
+   fill the new prefix: after the rollback they are back on the old image and the old
+   prefix.
+3. Pre-build the graphs into the new prefix with the **exact image CD just built**, without
+   touching the live deployments:
 
    ```bash
-   kubectl -n osrm create job osrm-bus-rebuild   --from=cronjob/osrm-bus-redeploy-cronjob
-   kubectl -n osrm create job osrm-rail-rebuild  --from=cronjob/osrm-rail-redeploy-cronjob
-   kubectl -n osrm create job osrm-ferry-rebuild --from=cronjob/osrm-ferry-redeploy-cronjob
-   # ...repeat for any other profiles (dev also has car)
+   ./prebuild-osrm-graph.sh dev v26.11 <osrm-api-image-tag>
    ```
 
-   Trigger this **promptly**: the deploy tooling auto-rolls-back a rollout that never goes
-   healthy, reverting to the previous (old-engine) image. If that happens before the graph
-   is rebuilt, you land on old-engine + new-data (the same incompatibility, mirrored) — just
-   re-deploy the new image once the rebuild has populated the prefix.
-
-4. Each job's final step restarts its deployment, which then pulls the freshly-built graph
-   and converges. Verify: `kubectl -n osrm rollout status deploy/osrm-bus` and that no pods
+   This runs download → extract → contract → upload for every profile of that environment
+   into `gs://ror-osrm-internal-<env>/v26.11/…`, with no redeploy. Wait for all Jobs to
+   complete and verify the data landed (the script prints the commands).
+4. Re-run the failed `deploy-dev` job. Every new pod now finds its data and the rollout
+   converges. Verify: `kubectl -n osrm rollout status deploy/osrm-bus` and that no pods
    remain in CrashLoopBackOff.
-5. Rollback: revert the image and `data.osrmVersion` to the previous prefix and redeploy —
-   the old graph data is still there.
+5. **tst, then prd:** run `./prebuild-osrm-graph.sh <env> v26.11 <osrm-api-image-tag>`
+   **before** approving the deployment to that environment, so the pods come up healthy on
+   the first attempt.
+6. Rollback: revert the image and `data.osrmVersion` to the previous prefix and redeploy —
+   the old graph data is still there. It is no longer refreshed after the flip, and the
+   bucket's lifecycle rule eventually deletes it, so roll back early or not at all.
+
+The OSM-change marker (`osm-latest.md5`) is shared by all prefixes. If the OSM data changes
+between the pre-build and the deploy, the new prefix stays one snapshot behind until the
+next OSM change triggers the regular rebuild.
 
 #### Environments still on the pre-rename ("water") chart
 
 Historical: dev, tst and prd are all on the post-rename chart as of 2026-08-03. Keep this
 section for reference if an environment is ever rolled back past that point.
 
-The deploy-then-rebuild flow above is only safe when the environment is already on the
-current chart, where the `osrm-water` Service selects `app: osrm-ferry` and the ferry
-Deployment exists. An environment still on the **pre-rename chart** has `osrm-water` as a *Deployment* (`app: osrm-water`) and the
-`osrm-water` Service selects `app: osrm-water` — there is no `osrm-ferry`. Deploying the
-current chart there does the **water→ferry rename and the v26 bump in one step**, which
-changes the risk:
+The procedure above assumes the environment is already on the current chart, where the
+`osrm-water` Service selects `app: osrm-ferry` and the ferry Deployment exists. An environment
+still on the **pre-rename chart** has `osrm-water` as a *Deployment* (`app: osrm-water`) and
+the `osrm-water` Service selects `app: osrm-water` — there is no `osrm-ferry`. Deploying the
+current chart there does the **water→ferry rename and the engine bump in one step**, which
+changes the risk of letting a first deploy crashloop on an empty prefix (step 2 above):
 
 - **bus / rail** — name unchanged, so old pods keep serving while new ones crashloop on the
   empty prefix. No outage (same as above).
@@ -124,8 +145,9 @@ changes the risk:
   aren't ready yet, so **`osrm-water.<env>.entur.internal` goes down** until ferry is healthy.
   With crashloop-then-rebuild that outage lasts the whole ~30-min rebuild.
 
-So for these environments use **build-then-flip** instead — pre-populate the new prefix
-*before* deploying, so the new pods (including ferry) come up healthy immediately:
+So for these environments never deploy onto an empty prefix, not even in dev: always
+pre-populate the new prefix *before* the first deploy, so the new pods (including ferry) come
+up healthy immediately. The example below is the v6 → v26 upgrade this was written for:
 
 1. Pre-build the graph into the new prefix without touching the live deployments, using the
    **exact image you are about to deploy**:
@@ -134,9 +156,9 @@ So for these environments use **build-then-flip** instead — pre-populate the n
    ./prebuild-osrm-graph.sh tst v26 <osrm-api-image-tag>
    ```
 
-   This runs download → extract → contract → upload for bus, rail and water into
+   This runs download → extract → contract → upload for every profile into
    `gs://ror-osrm-internal-<env>/v26/…`, with no redeploy — the running v6 pods are
-   unaffected. Wait for all three Jobs to complete and verify the data landed.
+   unaffected. Wait for all Jobs to complete and verify the data landed.
 2. Deploy the current chart (v26 image + `osrmVersion=v26` + the rename). Every new pod finds
    its data already present, so bus/rail converge with no outage and ferry/water has only a
    brief (~1–2 min) readiness gap when the Service flips, not a 30-min one.

@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
 #
 # Pre-build the OSRM graph into a NEW GCS prefix WITHOUT touching the live
-# deployments. Use this before deploying a new osrm-backend major (a "build-then-flip"
-# cutover) so the new pods find their data immediately.
+# deployments. Use this before deploying a new osrm-backend major.minor (a
+# "build-then-flip" cutover) so the new pods find their data immediately.
 #
-# Why this exists: an OSRM major bump changes the version-locked graph format AND (for
-# tst/prd) performs the water->ferry rename in the same deploy. If the new pods start
-# on an empty prefix they CrashLoopBackOff; for the renamed ferry/water Service that is
-# an actual outage (the Service flips to the not-yet-ready ferry pods). Pre-populating
-# the new prefix first avoids that: the new pods come up healthy on data that already
-# exists. See the "Upgrading the OSRM version" runbook in README.md.
+# Why this exists: the graph format is locked to the osrm-backend major.minor, so a
+# base-image bump needs graphs built by the new engine. If the new pods start on an
+# empty prefix they CrashLoopBackOff until the deploy times out and rolls back.
+# Pre-populating the new prefix first avoids that: the new pods come up healthy on data
+# that already exists. See the "Upgrading the OSRM version" runbook in README.md.
 #
 # It runs, per profile, the same pipeline as the redeploy CronJob's init containers
 # (download OSM -> osrm-extract -> osrm-contract -> gsutil upload) but with NO redeploy
@@ -18,18 +17,20 @@
 # Usage:
 #   ./prebuild-osrm-graph.sh <dev|tst|prd> <prefix> <image-tag>
 #
-# Example (prepare tst for v26 with the exact image you're about to deploy):
-#   ./prebuild-osrm-graph.sh tst v26 rutebanken.20260731-SHA6b34719
+# Example (prepare tst for v26.11 with the exact image you're about to deploy):
+#   ./prebuild-osrm-graph.sh tst v26.11 rutebanken.20261209-SHA6b34719
+#
+# <prefix> must be the data.osrmVersion of the chart you are about to deploy.
 #
 # IMPORTANT: <image-tag> MUST be the same osrm-api image you will deploy. The graph
-# format is version-locked, so pre-building with one v26 build and deploying a different
-# major/incompatible build would still crashloop. Pin the deploy to this image, or run
-# this immediately before the deploy with the current image.
+# format is version-locked, so pre-building with one build and deploying another with a
+# different osrm-backend major.minor would still crashloop. Pin the deploy to this image,
+# or run this immediately before the deploy with the current image.
 #
 set -euo pipefail
 
 ENV="${1:?usage: $0 <dev|tst|prd> <prefix> <image-tag>}"
-PREFIX="${2:?usage: $0 <dev|tst|prd> <prefix> <image-tag>   (e.g. v26)}"
+PREFIX="${2:?usage: $0 <dev|tst|prd> <prefix> <image-tag>   (e.g. v26.11)}"
 IMAGE_TAG="${3:?usage: $0 <dev|tst|prd> <prefix> <image-tag>   (e.g. rutebanken.20260731-SHA6b34719)}"
 
 IMAGE="eu.gcr.io/entur-system-1287/osrm-api:${IMAGE_TAG}"
@@ -43,7 +44,9 @@ case "$ENV" in
 esac
 
 # profile-lua : service-name (upload path suffix). ferry data is served under "water".
+# Keep in sync with `profiles` in helm/osrm/values.yaml and helm/osrm/env/values-kub-ent-*.yaml.
 PROFILES=( "bus:bus" "rail:rail" "ferry:water" )
+if [ "$ENV" = dev ]; then PROFILES+=( "car:car" ); fi
 
 echo "Pre-building osrm graph  env=$ENV  prefix=$PREFIX  image=$IMAGE"
 echo "  context = $CTX"
@@ -52,7 +55,7 @@ echo
 
 for entry in "${PROFILES[@]}"; do
   PROFILE="${entry%%:*}"; SVC="${entry##*:}"
-  JOB="osrm-${SVC}-prebuild-${PREFIX}"
+  JOB="osrm-${SVC}-prebuild-${PREFIX//./-}"   # dots are not valid in a DNS label
   echo ">>> $PROFILE -> gs://${BUCKET}/${PREFIX}/osrm-${SVC}/   (job: $JOB)"
   kubectl --context "$CTX" -n osrm delete job "$JOB" --ignore-not-found >/dev/null 2>&1 || true
   cat <<YAML | kubectl --context "$CTX" -n osrm apply -f -
@@ -129,5 +132,5 @@ for entry in "${PROFILES[@]}"; do SVC="${entry##*:}"
   echo "  gsutil ls gs://${BUCKET}/${PREFIX}/osrm-${SVC}/ | head"
 done
 echo
-echo "Only after all three prefixes are populated, deploy the ${IMAGE_TAG} chart"
+echo "Only after all ${#PROFILES[@]} prefixes are populated, deploy the ${IMAGE_TAG} chart"
 echo "(osrmVersion=${PREFIX}) to $ENV."

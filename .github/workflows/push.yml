@@ -45,6 +45,17 @@ jobs:
           for env in dev tst prd; do
             helm lint helm/osrm -f helm/osrm/env/values-kub-ent-${env}.yaml
           done
+      # OSRM graph data is locked to the engine's major.minor. A base-image bump without
+      # a new data prefix makes the new pods crashloop on the old graphs (see README).
+      - name: Check that data.osrmVersion matches the base image
+        run: |
+          image_version=$(sed -nE 's|^FROM ghcr\.io/project-osrm/osrm-backend:(v[0-9]+\.[0-9]+)\..*|\1|p' Dockerfile)
+          data_version=$(sed -nE 's|^  osrmVersion: *["']?([^"' ]+)["']?.*|\1|p' helm/osrm/values.yaml)
+          echo "base image: ${image_version:-<not found>}, data.osrmVersion: ${data_version:-<not found>}"
+          if [ -z "$image_version" ] || [ "$image_version" != "$data_version" ]; then
+            echo "::error::data.osrmVersion in helm/osrm/values.yaml must equal the major.minor of the osrm-backend base image in the Dockerfile. See 'Upgrading the OSRM version' in README.md."
+            exit 1
+          fi
 
   terraform-lint:
     uses: entur/gha-terraform/.github/workflows/lint.yml@v3
